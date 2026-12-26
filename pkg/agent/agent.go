@@ -36,6 +36,9 @@ type Config struct {
 	// ReportedSettings + sorted TemperatureSensors columns (without a leading
 	// timestamp column). When nil, LogStore is used if LogStore.Dir != "".
 	OnReadings func(now time.Time, header, row []interface{}) error
+	// OnEvent is an optional sink invoked when control state changes (pause,
+	// resume, auto_pause, boost_start, boost_done, boost_abort).
+	OnEvent func(now time.Time, event, detail string)
 
 	// Local controller state, quiet pauses, and proactive DHW settings.
 	StateFile                 string
@@ -221,6 +224,13 @@ func (r *runner) now() time.Time {
 	return r.cfg.Now()
 }
 
+func (r *runner) emitEvent(now time.Time, event, detail string) {
+	if r.cfg.OnEvent == nil {
+		return
+	}
+	r.cfg.OnEvent(now, event, detail)
+}
+
 func (r *runner) persistState() {
 	if err := saveState(r.cfg.StateFile, r.state); err != nil {
 		log.Printf("Failed to save state to %s: %v", r.cfg.StateFile, err)
@@ -236,7 +246,7 @@ func (r *runner) recoverStateOnStartup(ctx context.Context) {
 	if r.state.PauseActive {
 		if !r.state.PausePermanent && !r.state.PauseUntil.After(now) {
 			log.Printf("Startup recovery: pause expired at %v, resuming", r.state.PauseUntil)
-			r.resumeLocked(ctx, now, false)
+			r.resumeLocked(ctx, now, false, "startup-expired")
 		} else {
 			log.Printf("Startup recovery: keeping active pause (perm=%v, until=%v)", r.state.PausePermanent, r.state.PauseUntil)
 			r.writePauseOverridesToSheet(ctx)
@@ -440,13 +450,13 @@ func (r *runner) handleCommand(ctx context.Context, cmd command) error {
 	now := r.now()
 	switch cmd.kind {
 	case cmdPauseFor:
-		return r.startPause(ctx, now, cmd.duration, false, false, true)
+		return r.startPause(ctx, now, cmd.duration, false, false, true, "manual")
 	case cmdPausePermanent:
-		return r.startPause(ctx, now, 0, true, false, true)
+		return r.startPause(ctx, now, 0, true, false, true, "manual")
 	case cmdResume:
-		return r.resumeLocked(ctx, now, true)
+		return r.resumeLocked(ctx, now, true, "manual")
 	case cmdSetAutoPause:
-		r.setAutoPause(ctx, now, cmd.enabled, true)
+		r.setAutoPause(ctx, now, cmd.enabled, true, "manual")
 		return nil
 	case cmdTriggerBoost:
 		return r.triggerManualBoost(ctx, now)
@@ -469,12 +479,12 @@ func (r *runner) controlTick(ctx context.Context) {
 			r.syncPauseControlToSheet(ctx, "", false)
 		} else {
 			log.Printf("Pause expired at %v; resuming", r.state.PauseUntil)
-			_ = r.resumeLocked(ctx, now, false)
+			_ = r.resumeLocked(ctx, now, false, "timer")
 		}
 	} else if !r.state.PauseActive {
 		if inSched, rem := r.currentScheduledPause(now); inSched {
 			log.Printf("Entering scheduled pause for %v", rem)
-			_ = r.startPause(ctx, now, rem, false, true, false)
+			_ = r.startPause(ctx, now, rem, false, true, false, "auto")
 		}
 	}
 
@@ -492,10 +502,10 @@ func (r *runner) currentScheduledPause(now time.Time) (bool, time.Duration) {
 	return r.cfg.PauseTimeRanges.Contains(now)
 }
 
-func (r *runner) startPause(ctx context.Context, now time.Time, d time.Duration, permanent, scheduled, syncWant bool) error {
+func (r *runner) startPause(ctx context.Context, now time.Time, d time.Duration, permanent, scheduled, syncWant bool, source string) error {
 	// If a boost is active, clear it before entering standby so water_temp returns to base.
 	if r.state.BoostActive {
-		r.revertBoost(ctx, false, "entering pause")
+		r.revertBoost(ctx, false, "pause")
 	}
 
 	if !r.state.PauseActive {
@@ -541,10 +551,17 @@ func (r *runner) startPause(ctx context.Context, now time.Time, d time.Duration,
 		writeWant = true
 	}
 	r.syncPauseControlToSheet(ctx, wantToken, writeWant)
+	if permanent {
+		r.emitEvent(now, "pause", source+":permanent")
+	} else if scheduled {
+		r.emitEvent(now, "pause", source+":"+r.state.PauseUntil.Local().Format("15:04"))
+	} else {
+		r.emitEvent(now, "pause", source+":"+formatShortDuration(d))
+	}
 	return nil
 }
 
-func (r *runner) resumeLocked(ctx context.Context, now time.Time, manual bool) error {
+func (r *runner) resumeLocked(ctx context.Context, now time.Time, manual bool, source string) error {
 	hp := r.state.SavedHeatingProg
 	if hp == "" {
 		hp = r.currentBaseProgram(gs.HeatingProgram)
@@ -589,24 +606,30 @@ func (r *runner) resumeLocked(ctx context.Context, now time.Time, manual bool) e
 
 	r.clearPauseOverridesOnSheet(ctx, hp, wp)
 	r.syncPauseControlToSheet(ctx, "ein", true)
+	r.emitEvent(now, "resume", source)
 	return nil
 }
 
-func (r *runner) setAutoPause(ctx context.Context, now time.Time, enabled, syncWant bool) {
+func (r *runner) setAutoPause(ctx context.Context, now time.Time, enabled, syncWant bool, source string) {
 	r.state.AutoPauseEnabled = enabled
 	if !enabled {
 		r.state.SkipSchedUntil = time.Time{}
 	}
 	r.persistState()
 	r.syncAutoPauseControlToSheet(ctx, syncWant)
+	if enabled {
+		r.emitEvent(now, "auto_pause", source+":on")
+	} else {
+		r.emitEvent(now, "auto_pause", source+":off")
+	}
 
 	if !enabled && r.state.PauseActive && r.state.PauseScheduled {
-		_ = r.resumeLocked(ctx, now, false)
+		_ = r.resumeLocked(ctx, now, false, "auto-off")
 		return
 	}
 	if enabled && !r.state.PauseActive {
 		if inSched, rem := r.currentScheduledPause(now); inSched {
-			_ = r.startPause(ctx, now, rem, false, true, false)
+			_ = r.startPause(ctx, now, rem, false, true, false, "auto")
 		}
 	}
 }
@@ -735,6 +758,7 @@ func (r *runner) startBoost(ctx context.Context, now time.Time, baseWT float64, 
 	}
 
 	r.writeBoostOverrideToSheet(ctx, targetStr)
+	r.emitEvent(now, "boost_start", fmt.Sprintf("%s target=%s base=%s", reason, targetStr, baseStr))
 	return nil
 }
 
@@ -772,6 +796,11 @@ func (r *runner) revertBoost(ctx context.Context, consumeCooldown bool, reason s
 	r.persistState()
 
 	r.clearBoostOverrideOnSheet(ctx, baseStr)
+	if consumeCooldown {
+		r.emitEvent(now, "boost_done", fmt.Sprintf("%s base=%s", reason, baseStr))
+	} else {
+		r.emitEvent(now, "boost_abort", fmt.Sprintf("%s base=%s", reason, baseStr))
+	}
 }
 
 func (r *runner) evaluateBoostGuard(ctx context.Context, now time.Time) {
@@ -1135,7 +1164,7 @@ func (r *runner) pollSheetControls(ctx context.Context) {
 		if want != "" && want != sent && sent != want+"?" {
 			if enabled, valid := parseSheetBool(want); valid {
 				_ = r.sheet.WriteFacetValue(ctx, gs.FacetValue{Setting: ControlAutoPause, Facet: gs.Sent, Value: want})
-				r.setAutoPause(ctx, now, enabled, false)
+				r.setAutoPause(ctx, now, enabled, false, "sheet")
 			} else {
 				log.Printf("Ignoring invalid auto_pause want value %q", want)
 				_ = r.sheet.WriteFacetValue(ctx, gs.FacetValue{Setting: ControlAutoPause, Facet: gs.Sent, Value: want + "?"})
@@ -1150,14 +1179,14 @@ func (r *runner) pollSheetControls(ctx context.Context) {
 			switch strings.ToLower(want) {
 			case "ein", "an", "on", "resume":
 				_ = r.sheet.WriteFacetValue(ctx, gs.FacetValue{Setting: ControlPause, Facet: gs.Sent, Value: want})
-				_ = r.resumeLocked(ctx, now, true)
+				_ = r.resumeLocked(ctx, now, true, "sheet")
 			case "aus", "stop", "pause":
 				_ = r.sheet.WriteFacetValue(ctx, gs.FacetValue{Setting: ControlPause, Facet: gs.Sent, Value: want})
-				_ = r.startPause(ctx, now, 0, true, false, false)
+				_ = r.startPause(ctx, now, 0, true, false, false, "sheet")
 			default:
 				if d, err := time.ParseDuration(strings.ToLower(want)); err == nil && d > 0 {
 					_ = r.sheet.WriteFacetValue(ctx, gs.FacetValue{Setting: ControlPause, Facet: gs.Sent, Value: want})
-					_ = r.startPause(ctx, now, d, false, false, false)
+					_ = r.startPause(ctx, now, d, false, false, false, "sheet")
 				} else {
 					log.Printf("Ignoring invalid pause want value %q", want)
 					_ = r.sheet.WriteFacetValue(ctx, gs.FacetValue{Setting: ControlPause, Facet: gs.Sent, Value: want + "?"})

@@ -608,3 +608,75 @@ func TestSheetControlSync(t *testing.T) {
 		return !ctrl.Status().PauseActive
 	})
 }
+
+func TestOnEventCallbacks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	clk := newFakeClock(time.Date(2026, 12, 26, 10, 0, 0, 0, time.Local))
+	parser, can := initCan()
+	sheetClient, sheet := initSheet(ctx)
+	seedOccupiedSheet(sheet, "55")
+
+	var mu sync.Mutex
+	var events []string
+	cfg := Config{
+		UpdateCurrentSettings: true,
+		ApplyDesiredSettings:  true,
+		CanPollingInterval:    tick,
+		SheetPollingInterval:  step * 50,
+		ControlInterval:       tick,
+		ProactiveDHWEnabled:   true,
+		Now:                   clk.Now,
+		OnEvent: func(now time.Time, event, detail string) {
+			mu.Lock()
+			events = append(events, event+"|"+detail)
+			mu.Unlock()
+		},
+	}
+	ctrl := NewController(sheetClient, parser, can, nil, cfg)
+	go ctrl.Run(ctx)
+
+	can.simulateFrame(mustBuildFrame(t, us.IsAnswer, us.WaterProgramId, "Konstant"))
+	can.simulateFrame(mustBuildFrame(t, us.IsAnswer, us.DesiredConstantWaterTempId, float32(55)))
+	can.simulateFrame(mustBuildFrame(t, us.IsAnswer, us.DesiredWaterTempId, float32(55)))
+	can.simulateFrame(mustBuildFrame(t, us.IsAnswer, us.ActualWaterTempHigherId, float32(54)))
+	can.simulateFrame(mustBuildFrame(t, us.IsAnswer, us.DesiredHeaterTempId, float32(34)))
+	waitUntil(t, "armed", func() bool { return ctrl.Status().ProactiveDHWArmed })
+
+	if err := ctrl.TriggerDHWBoost(); err != nil {
+		t.Fatal(err)
+	}
+	can.simulateFrame(mustBuildFrame(t, us.IsAnswer, us.DesiredHeaterTempId, float32(63)))
+	time.Sleep(step)
+	can.simulateFrame(mustBuildFrame(t, us.IsAnswer, us.DesiredHeaterTempId, float32(63)))
+	waitUntil(t, "boost done", func() bool { return !ctrl.Status().BoostActive })
+
+	if err := ctrl.SetAutoPause(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.PauseFor(30 * time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Resume(); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{
+		"boost_start|manual target=60 base=55",
+		"boost_done|charging confirmed base=55",
+		"auto_pause|manual:on",
+		"pause|manual:30m",
+		"resume|manual",
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Errorf("event[%d] = %q, want %q", i, events[i], want[i])
+		}
+	}
+}
