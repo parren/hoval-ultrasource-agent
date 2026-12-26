@@ -215,6 +215,7 @@ func (c *clientImpl) InvalidateSettingValue(s Setting) {
 	c.mu.Lock()
 	delete(c.datedValues, s)
 	delete(c.writtenStable, s)
+	delete(c.pending, s)
 	c.mu.Unlock()
 }
 
